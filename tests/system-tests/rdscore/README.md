@@ -2,6 +2,91 @@
 
 Documentaion of parameters to be set for running this test suite.
 
+## ZTP firmware scenarios (CNF-24975)
+
+Git-declared BIOS firmware settings (`HostFirmwareSettings`) applied to a bare-metal
+worker during a GitOps ZTP scale-out cycle, verified in-band (HFS `spec==status`) and
+out-of-band (iDRAC Redfish full-attribute diff vs a committed baseline). The scenarios
+are part of this suite: the specs live in `tests/ztpfw-*.go` next to the top-level
+validation specs, and their helper packages (`gitops`, `transform`, `scalecycle`,
+`finishing`, `biosverify`, `tsparams`, `ztpfwconfig`, `ztpfwinittools`, `helpers`) live
+under `internal/`. There is no standalone `ztpfirmware` suite or feature.
+
+The scenarios automate the manual CNF-24975 firmware campaign: they drive the real
+site-config git repository (clone -> transform -> commit -> push over HTTP) and wait for
+the ArgoCD application to sync each pushed revision.
+
+Scenarios (selected via `ECO_TEST_LABELS`):
+
+| Label | Purpose |
+|---|---|
+| `ztpfw-preflight` | Read-only verification of the steady state A baseline: ArgoCD synced at git HEAD, ClusterInstance imageSet major.minor matches the live spoke version (in-place upgrades never rewrite the hand-maintained `clusterImageSetNameRef`; a drift would install the wrong version on a scaled-out worker), 5 nodes/BMHs/agents, healthy operators, worker HFS `Valid=True` with `spec==status`, iDRAC 0/471 attributes differing from the embedded baseline. Run this before anything mutating. |
+| `ztpfw-apply` | The TC2/TC3 scenario (see phases below). Leaves git and hardware at the applied state. |
+| `ztpfw-revert` | The TC5 scenario: one scale cycle delivering the baseline values back to the hardware; asserts a full out-of-band restoration (0/471 attributes vs the embedded baseline). Skips the values-flip commit when git already carries the baseline (e.g. after an apply-run rollback). |
+
+The apply scenario phases (single ordered spec, guarded Git rollback in `AfterAll`):
+
+1. **P1** — values-flip commit (`ProcCStates`/`ProcC1E` -> `Disabled`): inert on the
+   deployed node (create-time rendering); asserts the ConfigMap regenerated and the live
+   HFS spec untouched
+2. **P2** — scale-in: prep commit (cleanup annotations + `pruneManifests`), BMH pruned at
+   the prep sync, SiteConfig patches the flipped values onto the surviving HFS, leftover
+   agent deletion (cascades machine/node/spoke-side BMH), node block removal, InfraEnv
+   cleanup
+3. **P3** — scale-out: node block re-add (carries the firmware templateRef), BMH
+   inspection-skip annotate race (5 s polling), stuck PreprovisioningImage finalizer
+   fix, BIOS push during `preparing` (`ChangeDetected` True -> False), node join with
+   symptom-driven RE-IMAGE finishing (CSR approvals, OVN annotation cleanup, MCD
+   annotation bootstrap)
+4. **P4** — verification: HFS `spec==status` `Valid=True`, iDRAC payload keys changed
+   vs baseline, steady state A restored
+
+### ZTP firmware safety model
+
+- Node transforms resolve the target worker within `spec.nodes` before editing its
+  YAML. Unsupported or ambiguous layouts fail before the edit is pushed.
+- CSR approval checks the pending request's signed identity, authenticated requester,
+  signer and usages. Serving requests may name only the worker and its IP addresses
+  declared in Git.
+- The test requests a one-shot ArgoCD sync for each pushed revision without changing
+  the Application's sync policy or replacing a pending operation.
+- `AfterAll` attempts to restore the baseline Git revision on failure or an early
+  return only after the suite has pushed successfully. If the branch has advanced
+  beyond the suite's last successful push, rollback leaves it intact and reports
+  the conflict. A Git rollback does not itself verify node or BIOS recovery.
+- The repository URL/branch/path are discovered from the ArgoCD application itself —
+  nothing is hard-coded.
+- Unless a `ztpfw*`/`ztpfirmware` label is selected explicitly, the scenarios are
+  excluded from the rdscore suite run — the suite entry appends `!ztpfirmware` to the
+  label filter. The `ztpfw-apply` and `ztpfw-revert` scenarios mutate git, cluster and
+  hardware state and must always be an explicit, separately approved selection.
+
+### ZTP firmware environment variables
+
+Defined in `tests/system-tests/rdscore/internal/ztpfwconfig/config.go`.
+
+| Variable | Required | Purpose |
+|----------|----------|---------|
+| `KUBECONFIG` | Yes | Path to the spoke cluster kubeconfig |
+| `ECO_RDSCORE_ZTPFW_KUBECONFIG_HUB` | Yes | Path to the hub cluster kubeconfig (ArgoCD, SiteConfig, BMO) |
+| `ECO_RDSCORE_ZTPFW_WORKER_HOSTNAME` | Yes | FQDN of the scale-out worker (== BMH/HFS name) |
+| `ECO_RDSCORE_ZTPFW_GIT_USER` | apply | Git user for HTTP push to the site-config repository |
+| `ECO_RDSCORE_ZTPFW_GIT_TOKEN` | apply | Git token/password for HTTP push |
+| `ECO_RDSCORE_ZTPFW_ARGOCD_APP` | No | ArgoCD application name (default `clusters`) |
+| `ECO_RDSCORE_ZTPFW_STOP_AFTER_PHASE` | No | Stop after a phase for validation runs: `p1`, `p2` or `p3`; empty runs all |
+| `ECO_RDSCORE_ZTPFW_BMC_SECRET` | No | Hub secret with the worker BMC credentials (default `<spoke>-bmc-secret`) |
+| `ECO_RDSCORE_ZTPFW_BMC_HOST` | No | Worker BMC address override (parsed from the ClusterInstance `bmcAddress` when empty) |
+| `ECO_RDSCORE_ZTPFW_GIT_NAME` | No | Git commit identity name (default `eco-gotests`) |
+| `ECO_RDSCORE_ZTPFW_GIT_EMAIL` | No | Git commit identity email (default `eco-gotests@localhost`) |
+
+### Running the ZTP firmware scenarios
+
+```bash
+export ECO_TEST_FEATURES=rdscore
+export ECO_TEST_LABELS=ztpfw-preflight   # then ztpfw-apply, then ztpfw-revert
+make run-tests
+```
+
 ## Environment Variables
 
 All environment variables are defined in
